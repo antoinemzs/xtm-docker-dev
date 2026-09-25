@@ -1,0 +1,364 @@
+services:
+  edis:
+    container_name: xtm-dev-redis
+    image: redis:8.6.4
+    restart: unless-stopped
+    ports:
+      - 6379:6379
+  xtm-dev-redis-insight:
+    container_name: xtm-dev-redis-insight
+    image: redislabs/redisinsight:latest
+    restart: unless-stopped
+    ports:
+      - 8001:8001
+      - 5540:5540
+  xtm-dev-elasticsearch:
+    container_name: xtm-dev-elasticsearch
+    image: docker.elastic.co/elasticsearch/elasticsearch:9.5.1
+    volumes:
+      - esdata:/usr/share/elasticsearch/data
+      - essnapshots:/usr/share/elasticsearch/snapshots
+    environment:
+      - discovery.type=single-node
+      - xpack.ml.enabled=false
+      - xpack.security.enabled=false
+      # -XX:UseSVE=0 is necessary for Apple Silicon architecture (M1/M2/M3/M4)
+      - "ES_JAVA_OPTS=-Xms2G -Xmx2G -XX:+IgnoreUnrecognizedVMOptions -XX:UseSVE=0"
+      - "CLI_JAVA_OPTS=-XX:+IgnoreUnrecognizedVMOptions -XX:UseSVE=0"
+    restart: unless-stopped
+    ulimits:
+      memlock:
+        soft: -1
+        hard: -1
+      nofile:
+        soft: 65536
+        hard: 65536
+    ports:
+      - 9200:9200
+      - 9300:9300
+    healthcheck:
+      test: ["CMD-SHELL", "curl -s http://localhost:9200/_cluster/health | grep -q '\"status\":\"green\"\\|\"status\":\"yellow\"'"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+
+  xtm-dev-kibana:
+    container_name: xtm-dev-kibana
+    image: kibana:8.19.21
+    environment:
+      - ELASTICSEARCH_HOSTS=http://xtm-dev-elasticsearch:9200
+    restart: unless-stopped
+    ports:
+      - 5601:5601
+    depends_on:
+      - xtm-dev-elasticsearch
+  xtm-dev-smtp:
+    container_name: xtm-dev-smtp
+    image: maildev/maildev:2.2.1
+    restart: unless-stopped
+    ports:
+      - 1025:1025
+      - 1080:1080
+
+  # Disabled by default, to run use:
+  # podman compose --profile opensearch up -d
+  # in opencti configuration:
+  # "elasticsearch": {
+  #     "url": "http://localhost:9201",
+  #     "username": "admin",
+  #     "password": "GraceH00per!"
+  xtm-dev-opensearch:
+    profiles: [opensearch]
+    container_name: xtm-dev-opensearch
+    build: ./opensearch
+    volumes:
+      - osdata:/usr/share/opensearch/data
+      - ossnapshots:/usr/share/opensearch/snapshots
+    environment:
+      - discovery.type=single-node
+      - plugins.security.disabled=true
+      - bootstrap.memory_lock=true
+      - OPENSEARCH_JAVA_OPTS=-Xms2G -Xmx2G
+      - OPENSEARCH_INITIAL_ADMIN_PASSWORD=GraceH00per! # minimum 8 character password and must contain at least one uppercase letter, one lowercase letter, one digit, and one special character that is strong.
+    ulimits:
+      memlock:
+        soft: -1 # Set memlock to unlimited (no soft or hard limit)
+        hard: -1
+      nofile:
+        soft: 65536 # Maximum number of open files for the opensearch user - set to at least 65536
+        hard: 65536
+    ports:
+      - 9201:9200
+      - 9600:9600
+  xtm-dev-opensearch-dashboards:
+    profiles: [opensearch]
+    image: opensearchproject/opensearch-dashboards:3.7.0
+    container_name: xtm-dev-opensearch-dashboards
+    ports:
+      - 5602:5601 # Map host port 5601 to container port 5601
+    expose:
+      - 5602 # Expose port 5601 for web access to OpenSearch Dashboards
+    environment:
+      OPENSEARCH_HOSTS: '["http://xtm-dev-opensearch:9200"]' # Define the OpenSearch nodes that OpenSearch Dashboards will query
+      DISABLE_SECURITY_DASHBOARDS_PLUGIN: "true"
+
+  xtm-dev-minio:
+    container_name: xtm-dev-minio
+    image: pgsty/silo:RELEASE.2026-09-03T13-18-01Z
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ADMIN_USERNAME}
+      MINIO_ROOT_PASSWORD: ${MINIO_ADMIN_PASSWORD}
+    command: server /data --console-address ":9001"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
+      interval: 30s
+      timeout: 20s
+      retries: 3
+    restart: unless-stopped
+  xtm-dev-rabbitmq:
+    container_name: xtm-dev-rabbitmq
+    image: rabbitmq:4.3.6-management
+    restart: unless-stopped
+    volumes:
+      - ./rabbitmq.config:/etc/rabbitmq/conf.d/90-userdefined.conf
+    ports:
+      - 5672:5672
+      - 15672:15672
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  ## OAEV specific
+  # Development PostgreSQL database (persistent storage)
+  xtm-dev-pgsql:
+    container_name: xtm-dev-pgsql
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: openaev
+    ports:
+      - "5432:5432"
+    restart: unless-stopped
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d openaev"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # OAEV testing PG database
+  xtm-test-pgsql:
+    container_name: xtm-test-pgsql
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: openaev
+    ports:
+      - "5433:5432"
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "${POSTGRES_USER}", "-d", "openaev"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # Test Silo object storage (S3-compatible)
+  xtm-test-minio:
+    container_name: xtm-test-minio
+    image: pgsty/silo:latest
+    ports:
+      - "11000:9000"
+      - "11001:9001"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ADMIN_USERNAME}
+      MINIO_ROOT_PASSWORD: ${MINIO_ADMIN_PASSWORD}
+    command: server /data --console-address ":9001"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
+      interval: 30s
+      timeout: 20s
+      retries: 3
+    restart: unless-stopped
+
+  # Test Elasticsearch (ephemeral - no volume for clean test runs)
+  xtm-test-elasticsearch:
+    container_name: xtm-test-elasticsearch
+    image: docker.elastic.co/elasticsearch/elasticsearch:9.5.1
+    environment:
+      - discovery.type=single-node
+      - xpack.ml.enabled=false
+      - xpack.security.enabled=false
+      # -XX:UseSVE=0 is necessary for Apple Silicon architecture (M1/M2/M3/M4)
+      - "ES_JAVA_OPTS=-Xms2G -Xmx2G -XX:+IgnoreUnrecognizedVMOptions -XX:UseSVE=0"
+      - "CLI_JAVA_OPTS=-XX:+IgnoreUnrecognizedVMOptions -XX:UseSVE=0"
+    restart: unless-stopped
+    ulimits:
+      memlock:
+        soft: -1
+        hard: -1
+      nofile:
+        soft: 65536
+        hard: 65536
+    ports:
+      - 9201:9200
+      - 9301:9300
+    healthcheck:
+      test: ["CMD-SHELL", "curl -s http://localhost:9200/_cluster/health | grep -q '\"status\":\"green\"\\|\"status\":\"yellow\"'"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+
+  ## Telemetry + tracing dependencies
+  ## podman compose --profile telemetry up -d (launch everything + telemetry)
+  xtm-dev-telemetry-pyroscope:
+    container_name: xtm-dev-telemetry-pyroscope
+    image: grafana/pyroscope
+    restart: unless-stopped
+    ports:
+      - "4040:4040"
+    profiles:
+      - "telemetry"
+  xtm-dev-telemetry-jaegertracing:
+    container_name: xtm-dev-telemetry-jaegertracing
+    image: jaegertracing/all-in-one:latest
+    environment:
+      COLLECTOR_OTLP_ENABLED: "true"
+    ports:
+      - "16686:16686"
+      - "4318:4318"
+    profiles:
+      - "telemetry"
+  xtm-dev-telemetry-otlp:
+    container_name: xtm-dev-telemetry-otlp
+    image: otel/opentelemetry-collector-contrib:0.161.0
+    restart: unless-stopped
+    volumes:
+      - "./otlp-config.yaml:/etc/config/otlp-config.yaml"
+    command:
+      - '--config=/etc/config/otlp-config.yaml'
+    ports:
+      - "1110:1110"
+      - "8889:8889"
+    profiles:
+      - "telemetry"
+  xtm-dev-telemetry-prometheus:
+    container_name: xtm-dev-telemetry-prometheus
+    image: prom/prometheus:v3.14.0
+    restart: unless-stopped
+    volumes:
+      - "./prometheus.yml:/etc/prometheus/prometheus.yml"
+    ports:
+      - "9090:9090"
+    profiles:
+      - "telemetry"
+  xtm-dev-telemetry-grafana:
+    image: grafana/grafana:13.1.0-25893932881
+    container_name: xtm-dev-telemetry-grafana
+    ports:
+      - "3100:3000"
+    environment:
+      - GF_SECURITY_ADMIN_PASSWORD=admin
+    depends_on:
+      - xtm-dev-telemetry-prometheus
+    profiles:
+      - "telemetry"
+
+  # SAML / OpenId provider with keycloak - disabled by default
+  # docker compose --profile keycloak up -d
+  xtm-dev-keycloak:
+    profiles: [keycloak]
+    image: quay.io/keycloak/keycloak:26.4.5
+    volumes:
+      - keycloakdata:/opt/keycloak/data
+      - ./keycloak-configuration:/opt/keycloak/data/import
+    container_name: xtm-dev-keycloak
+    command: start-dev --import-realm --verbose
+    # use below command to export a configuration. Remember to remove admin user.
+    #command: export --dir /opt/keycloak/data/import/export --users same_file
+    environment:
+      KC_BOOTSTRAP_ADMIN_USERNAME: "admin"
+      KC_BOOTSTRAP_ADMIN_PASSWORD: "admin"
+    ports:
+      - "9999:8080"
+
+  xtm-dev-mokapi:
+    image: mokapi/mokapi:latest
+    profiles: [mokapi]
+    container_name: xtm-dev-mokapi
+    command: mokapi --providers.file.directory=/share
+    volumes:
+      - "./mock-api:/share"
+    ports:
+      - "8090:80"
+      - "1389:389"
+      - "9080:8080"
+
+
+  ### XTM composer
+  # RSA key generator & XTM Composer (needed only for injector integration testing)
+  rsa-key-generator:
+    container_name: rsa-key-generator
+    image: alpine/openssl:3.5.8
+    volumes:
+      - rsakeys:/keys
+    entrypoint: [ "/bin/ash" ]
+    command: [ "-c", "if [ ! -f /keys/private_key.pem ]; then openssl genpkey -algorithm RSA -out /keys/private_key.pem -pkeyopt rsa_keygen_bits:4096; fi && tail -f /dev/null" ]
+    healthcheck:
+      test: [ "CMD", "test", "-f", "/keys/private_key.pem" ]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+    restart: always
+  xtm-composer:
+    container_name: xtm-composer
+    image: filigran/xtm-composer:latest
+    platform: linux/amd64
+    network_mode: host # allow connecting to non docker local instance
+    environment:
+      - MANAGER__ID=${XTM_COMPOSER_ID}
+      - "MANAGER__NAME=XTM Integrations Manager"
+      - MANAGER__CREDENTIALS_KEY_FILEPATH=/keys/private_key.pem
+      - OPENAEV__ENABLE=true
+      - OPENCTI__ENABLE=false
+      - OPENAEV__URL=${OPENAEV_URL:-http://localhost:8080}
+      - OPENAEV__TOKEN=${OPENAEV_ADMIN_TOKEN}
+      - OPENAEV__DAEMON__SELECTOR=docker
+      # Workaround: pending https://github.com/FiligranHQ/xtm-composer/issues/64,
+      # use OPENCTI__ keys to customise the docker daemon
+      - OPENCTI__DAEMON__DOCKER__NETWORK_MODE=host
+      - OPENAEV__DAEMON__DOCKER__NETWORK_MODE=host
+      - OPENAEV__DAEMON__DOCKER__PRIVILEGED=${OPENAEV_DAEMON_DOCKER_PRIVILEGED:-false}
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - rsakeys:/keys:ro  # RSA key mounted as read-only
+    depends_on:
+      rsa-key-generator:
+        condition: service_healthy
+      xtm-dev-rabbitmq:
+        condition: service_healthy
+    restart: always
+
+volumes:
+  esdata:
+    driver: local
+  essnapshots:
+    driver: local
+  osdata:
+    driver: local
+  ossnapshots:
+    driver: local
+  keycloakdata:
+    driver: local
+  pgdata:
+    driver: local
+  rsakeys:
+    driver: local
+
